@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>คาถาซ่อมแซม</title>
+<style>
+  :root{--bg:#14100c;--panel:#221b14;--fg:#f6ecd9;--dim:#b7a789;--gold:#e8b84b;--rec:#e8505f}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,"Noto Sans Thai",sans-serif}
+  body{display:flex;flex-direction:column}
+  #step{padding:10px 16px;text-align:center;font-size:18px;font-weight:700;background:var(--panel);color:var(--gold)}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:6px}
+  canvas{max-width:100%;max-height:100%;background:#000;border-radius:10px}
+  #bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:8px 16px;background:var(--panel)}
+  button,a.btn{font:inherit;color:var(--fg);background:#352a1d;border:1px solid #67522f;border-radius:8px;padding:8px 15px;cursor:pointer;text-decoration:none}
+  button:disabled{opacity:.4}
+  #start{background:var(--gold);border-color:var(--gold);color:#2a1c00;font-weight:700}
+  #rec.on{background:var(--rec);border-color:var(--rec)}
+  #status{width:100%;text-align:center;color:var(--dim);font-size:13px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="step">คาถาซ่อมแซม · กด "เปิดกล้อง" เพื่อเริ่ม</div>
+<div id="stage"><canvas id="view" width="1280" height="720"></canvas></div>
+<div id="bar">
+  <button id="start">เปิดกล้อง</button>
+  <button id="skip">⏭ ข้ามขั้น</button>
+  <button id="again">↺ เริ่มใหม่</button>
+  <button id="rec" disabled>● อัดคลิป</button>
+  <a id="save" class="btn" hidden>บันทึกคลิปลงเครื่อง</a>
+  <div id="status"></div>
+</div>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+const $ = id => document.getElementById(id);
+const canvas = $("view"), ctx = canvas.getContext("2d");
+const video = document.createElement("video");
+video.muted = true;
+video.playsInline = true;
+const smokeLayer = document.createElement("canvas"), smokeCtx = smokeLayer.getContext("2d");
+
+let detector = null, recorder = null, hands = [], lastVideoTime = -1, last = performance.now();
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ================= เสียง =================
+let audio = null, out = null, audioOut = null, noiseBuffer = null;
+function ensureAudio() {
+  if (audio) { audio.resume(); return; }
+  try {
+    audio = new AudioContext();
+    out = audio.createDynamicsCompressor();
+    out.connect(audio.destination);
+    audioOut = audio.createMediaStreamDestination();
+    out.connect(audioOut);
+    noiseBuffer = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+    const d = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch (err) { console.warn(err); audio = null; }
+}
+function tone(freq, { to = freq, vol = .15, dur = .4, delay = 0, type = "sine", attack = .01 } = {}) {
+  if (!audio) return;
+  const t = audio.currentTime + delay, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + attack + dur);
+  g.gain.setValueAtTime(.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + attack);
+  g.gain.exponentialRampToValueAtTime(.0001, t + attack + dur);
+  o.connect(g); g.connect(out);
+  o.start(t); o.stop(t + attack + dur + .05);
+}
+function noise({ freq = 2000, to = freq, vol = .3, dur = .3, delay = 0, type = "bandpass", attack = .01 } = {}) {
+  if (!audio) return;
+  const t = audio.currentTime + delay, s = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  s.buffer = noiseBuffer;
+  s.loop = true;
+  f.type = type;
+  f.frequency.setValueAtTime(freq, t);
+  f.frequency.exponentialRampToValueAtTime(to, t + attack + dur);
+  g.gain.setValueAtTime(.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + attack);
+  g.gain.exponentialRampToValueAtTime(.0001, t + attack + dur);
+  s.connect(f); f.connect(g); g.connect(out);
+  s.start(t); s.stop(t + attack + dur + .05);
+}
+const sound = {
+  summon: () => [523, 659, 784, 1047].forEach((f, i) => tone(f, { delay: i * .07, dur: .5 })),
+  shatter: () => {
+    noise({ freq: 3000, type: "highpass", vol: .5, dur: .25 });
+    tone(150, { to: 50, vol: .4, dur: .25, type: "triangle" });
+    for (let i = 0; i < 14; i++) tone(rand(2000, 6000), { delay: rand(0, .45), vol: .07, dur: .12 });
+  },
+  cauldron: () => { noise({ freq: 200, to: 900, vol: .3, dur: .8, attack: .2 }); tone(90, { to: 140, vol: .3, dur: .8, type: "triangle" }); },
+  bubble: () => tone(rand(180, 420), { to: rand(500, 900), vol: .05, dur: .09 }),
+  plop: () => { tone(600, { to: 90, vol: .35, dur: .22 }); noise({ freq: 1200, to: 400, vol: .25, dur: .35, delay: .08 }); },
+  stir: p => { noise({ freq: 400 + p * 1400, to: 700 + p * 1800, vol: .12, dur: .35, attack: .1 }); tone(330 * 2 ** (p * 1.5), { vol: .08, dur: .35 }); },
+  ready: () => [880, 1320, 1760].forEach((f, i) => tone(f, { delay: i * .12, dur: 1, vol: .14 })),
+  repair: () => {
+    noise({ freq: 300, to: 5000, vol: .25, dur: .15, attack: 1.3 });
+    [392, 494, 587, 784, 988, 1175, 1568].forEach((f, i) => tone(f, { delay: i * .17, dur: 1.2, vol: .11 }));
+    [523, 659, 784, 1047, 1319].forEach(f => tone(f, { delay: 1.45, dur: 1.8, vol: .09, type: "triangle" }));
+  },
+};
+
+// ================= รูปของต่าง ๆ =================
+function sprite(draw) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 256;
+  const x = c.getContext("2d");
+  x.lineJoin = x.lineCap = "round";
+  draw(x);
+  return c;
+}
+const shine = (x, light, dark) => {
+  const g = x.createLinearGradient(50, 0, 210, 0);
+  g.addColorStop(0, dark); g.addColorStop(.35, light); g.addColorStop(1, dark);
+  return g;
+};
+const THINGS = [
+  { name: "แจกัน", img: sprite(x => {
+    x.fillStyle = shine(x, "#7fc4ff", "#1d4f9e");
+    x.beginPath();
+    x.moveTo(96, 28); x.lineTo(160, 28);
+    x.bezierCurveTo(142, 62, 144, 78, 164, 96);
+    x.bezierCurveTo(224, 140, 200, 214, 162, 232);
+    x.lineTo(94, 232);
+    x.bezierCurveTo(56, 214, 32, 140, 92, 96);
+    x.bezierCurveTo(112, 78, 114, 62, 96, 28);
+    x.fill();
+    x.strokeStyle = "#ffe08a"; x.lineWidth = 7;
+    for (const y of [128, 190]) { x.beginPath(); x.moveTo(62, y); x.quadraticCurveTo(128, y + 18, 194, y); x.stroke(); }
+    x.fillStyle = "#ffe08a";
+    for (let i = 0; i < 5; i++) { x.beginPath(); x.arc(76 + i * 26, 166, 7, 0, 7); x.fill(); }
+  }) },
+  { name: "ถ้วยชา", img: sprite(x => {
+    x.strokeStyle = "#c8485f"; x.lineWidth = 16;
+    x.beginPath(); x.arc(192, 130, 34, -1.5, 1.9); x.stroke();
+    x.fillStyle = shine(x, "#fff6ee", "#d9a9a4");
+    x.beginPath(); x.moveTo(52, 82); x.lineTo(196, 82);
+    x.bezierCurveTo(196, 220, 52, 220, 52, 82); x.fill();
+    x.beginPath(); x.ellipse(124, 206, 96, 17, 0, 0, 7); x.fill();
+    x.strokeStyle = "#c8485f"; x.lineWidth = 7;
+    x.beginPath(); x.moveTo(52, 84); x.lineTo(196, 84); x.stroke();
+    x.fillStyle = "#c8485f";
+    for (let i = 0; i < 6; i++) { const a = i / 6 * 7; x.beginPath(); x.arc(124 + Math.cos(a) * 17, 132 + Math.sin(a) * 17, 11, 0, 7); x.fill(); }
+    x.fillStyle = "#ffd25a"; x.beginPath(); x.arc(124, 132, 11, 0, 7); x.fill();
+  }) },
+  { name: "นาฬิกา", img: sprite(x => {
+    x.fillStyle = shine(x, "#ffe39a", "#9a6a14");
+    x.beginPath(); x.arc(128, 136, 100, 0, 7); x.fill();
+    x.beginPath(); x.arc(128, 30, 18, 0, 7); x.fill();
+    x.fillStyle = "#fbf3df"; x.beginPath(); x.arc(128, 136, 78, 0, 7); x.fill();
+    x.strokeStyle = "#4a3410"; x.lineWidth = 6;
+    for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2; x.beginPath(); x.moveTo(128 + Math.cos(a) * 62, 136 + Math.sin(a) * 62); x.lineTo(128 + Math.cos(a) * 72, 136 + Math.sin(a) * 72); x.stroke(); }
+    x.lineWidth = 9; x.beginPath(); x.moveTo(128, 136); x.lineTo(128, 86); x.moveTo(128, 136); x.lineTo(164, 152); x.stroke();
+  }) },
+];
+const INGREDIENTS = [
+  { name: "รวงข้าว", color: [196, 160, 40], img: sprite(x => {
+    x.strokeStyle = "#a8862a"; x.lineWidth = 7;
+    x.beginPath(); x.moveTo(70, 240); x.quadraticCurveTo(96, 40, 200, 80); x.stroke();
+    for (let i = 0; i < 18; i++) {
+      const u = .35 + i / 28, px = (1 - u) ** 2 * 70 + 2 * u * (1 - u) * 96 + u * u * 200, py = (1 - u) ** 2 * 240 + 2 * u * (1 - u) * 40 + u * u * 80;
+      const side = i % 2 ? 1 : -1;
+      x.strokeStyle = "#c9a43a"; x.lineWidth = 3;
+      x.beginPath(); x.moveTo(px, py); x.lineTo(px + side * 22 + 8, py + 24); x.stroke();
+      x.fillStyle = i % 3 ? "#f2cf5b" : "#ffe28a";
+      x.beginPath(); x.ellipse(px + side * 22 + 8, py + 34, 8, 17, -side * .4, 0, 7); x.fill();
+    }
+  }) },
+  { name: "ขนม้าเฒ่า", color: [150, 150, 165], img: sprite(x => {
+    for (let i = 0; i < 46; i++) {
+      x.strokeStyle = `hsl(35 8% ${55 + (i * 7) % 40}%)`; x.lineWidth = 2.5;
+      const s = i - 23;
+      x.beginPath(); x.moveTo(118 + s * .8, 40);
+      x.bezierCurveTo(80 + s * 2, 100, 190 + s * 1.5, 150, 120 + s * 3.4, 232 - Math.abs(s));
+      x.stroke();
+    }
+    x.strokeStyle = "#7a4a2a"; x.lineWidth = 15;
+    x.beginPath(); x.moveTo(96, 56); x.lineTo(144, 58); x.stroke();
+  }) },
+  { name: "ผงขี้เถ้า", color: [90, 90, 96], img: sprite(x => {
+    x.fillStyle = "#8a6a46";
+    x.beginPath(); x.moveTo(52, 140); x.bezierCurveTo(56, 262, 200, 262, 204, 140); x.fill();
+    x.fillStyle = "#5c452c"; x.beginPath(); x.ellipse(128, 140, 76, 20, 0, 0, 7); x.fill();
+    x.fillStyle = "#6e6e74";
+    x.beginPath(); x.moveTo(60, 140); x.quadraticCurveTo(128, 44, 196, 140); x.quadraticCurveTo(128, 162, 60, 140); x.fill();
+    for (let i = 0; i < 110; i++) {
+      const u = (i * .618) % 1, v = (i * .377) % 1;
+      x.fillStyle = `hsl(240 4% ${30 + (i * 13) % 50}%)`;
+      x.beginPath(); x.arc(78 + u * 100, 140 - v * 40 * Math.sin(u * Math.PI), 2 + (i % 3), 0, 7); x.fill();
+    }
+  }) },
+];
+
+const puff = (() => {
+  const c = document.createElement("canvas");
+  c.width = c.height = 128;
+  const x = c.getContext("2d"), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "rgba(226,215,255,.9)");
+  g.addColorStop(.5, "rgba(180,170,225,.35)");
+  g.addColorStop(1, "rgba(180,170,225,0)");
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  return c;
+})();
+
+// เศษของ: ตัดรูปเป็นชิ้นสามเหลี่ยม แล้วประกอบกลับได้
+function makeShards(img) {
+  const mid = { x: 128 + rand(-15, 15), y: 135 + rand(-15, 15) }, n = 8;
+  const ringAt = r => Array.from({ length: n }, (_, i) => {
+    const a = i / n * Math.PI * 2 + rand(-.2, .2), k = r + rand(-10, 10);
+    return { x: mid.x + Math.cos(a) * k, y: mid.y + Math.sin(a) * k };
+  });
+  const inner = ringAt(55), outer = ringAt(200), polys = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    polys.push([mid, inner[i], inner[j]], [inner[i], outer[i], outer[j], inner[j]]);
+  }
+  return polys.map(p => {
+    const cx = p.reduce((s, q) => s + q.x, 0) / p.length, cy = p.reduce((s, q) => s + q.y, 0) / p.length;
+    const a = Math.atan2(cy - mid.y, cx - mid.x) + rand(-.4, .4);
+    const piece = document.createElement("canvas"), edge = document.createElement("canvas");
+    for (const c of [piece, edge]) {
+      c.width = c.height = 256;
+      const x = c.getContext("2d");
+      x.beginPath();
+      p.forEach((q, i) => x[i ? "lineTo" : "moveTo"](q.x, q.y));
+      x.closePath();
+      x.clip();
+      x.drawImage(img, 0, 0);
+      if (c === edge) {
+        x.globalCompositeOperation = "source-atop";
+        x.strokeStyle = "rgba(255,245,215,.95)";
+        x.lineWidth = 6;
+        x.stroke();
+      }
+    }
+    return { piece, edge, p, cx: clamp(cx, 40, 216), cy: clamp(cy, 40, 216), dx: Math.cos(a) * rand(40, 150), dy: Math.sin(a) * rand(40, 150), rot: rand(-2.5, 2.5),
+      hx: rand(-55, 55), hy: rand(-35, 35) };
+  });
+}
+
+// spread 0 = ติดกัน, 1 = แตกกระจาย, held 1 = รวมเป็นกองในมือ
+function drawShards(img, shards, x, y, size, spread, held) {
+  const k = size / 256;
+  for (const s of shards) {
+    const ox = (s.cx - 128 + s.dx) * (1 - held) + s.hx * held, oy = (s.cy - 128 + s.dy) * (1 - held) + s.hy * held;
+    const px = (s.cx - 128) * (1 - spread) + ox * spread, py = (s.cy - 128) * (1 - spread) + oy * spread;
+    ctx.save();
+    ctx.translate(x + px * k, y + py * k);
+    ctx.rotate(s.rot * spread);
+    ctx.scale(k * (1 - spread * held * .25), k * (1 - spread * held * .25));
+    ctx.translate(-s.cx, -s.cy);
+    ctx.drawImage(spread > .02 ? s.edge : s.piece, 0, 0);
+    ctx.restore();
+  }
+}
+
+// ================= หม้อต้มยา =================
+function pot() {
+  const R = Math.min(canvas.width * .17, canvas.height * .16);
+  return { x: canvas.width / 2, y: canvas.height - R * 1.9, R, top: canvas.height * .18 };
+}
+let liquid = [60, 150, 90], liquidGoal = liquid.slice(), potShow = 0, bubbleTime = 0;
+
+function drawPot(t, dt) {
+  const { x, y, R } = pot();
+  liquid = liquid.map((v, i) => v + (liquidGoal[i] - v) * Math.min(1, dt * 3));
+  const rgb = liquid.map(Math.round).join(",");
+  ctx.save();
+  ctx.translate(x, y + (1 - potShow) * R * 4);
+  ctx.globalAlpha = potShow;
+
+  // ไฟใต้หม้อ
+  for (let i = -3; i <= 3; i++) {
+    const h = R * (.45 + Math.sin(t * 11 + i * 2) * .12);
+    for (const [color, k] of [["#ff6a1f", 1], ["#ffd24a", .55]]) {
+      const fx = i * R * .22, fy = R * 1.75;
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.moveTo(fx - R * .14 * k, fy);
+      ctx.quadraticCurveTo(fx - R * .1 * k, fy - h * k * .7, fx + Math.sin(t * 7 + i) * R * .07, fy - h * k * 1.25);
+      ctx.quadraticCurveTo(fx + R * .16 * k, fy - h * k * .6, fx + R * .14 * k, fy);
+      ctx.fill();
+    }
+  }
+  // ตัวหม้อเหล็ก
+  const g = ctx.createRadialGradient(-R * .4, R * .3, R * .1, 0, R * .5, R * 1.4);
+  g.addColorStop(0, "#5b5a66"); g.addColorStop(1, "#111015");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(-R, 0);
+  ctx.bezierCurveTo(-R * 1.45, R * .5, -R * 1.1, R * 1.55, 0, R * 1.55);
+  ctx.bezierCurveTo(R * 1.1, R * 1.55, R * 1.45, R * .5, R, 0);
+  ctx.fill();
+  ctx.strokeStyle = "#26252d"; ctx.lineWidth = R * .09;
+  for (const s of [-1, 1]) { ctx.beginPath(); ctx.arc(s * R * 1.17, R * .48, R * .2, 0, 7); ctx.stroke(); }
+  // น้ำยา
+  ctx.fillStyle = "#1a191f";
+  ctx.beginPath(); ctx.ellipse(0, 0, R * 1.12, R * .32, 0, 0, 7); ctx.fill();
+  ctx.shadowColor = `rgb(${rgb})`; ctx.shadowBlur = 30;
+  ctx.fillStyle = `rgb(${rgb})`;
+  ctx.beginPath(); ctx.ellipse(0, 0, R * .96, R * .23, 0, 0, 7); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = "rgba(255,255,255,.6)"; ctx.lineWidth = 2;
+  for (let i = 0; i < 7; i++) {
+    const k = (t * (.5 + i * .08) + i * .37) % 1;
+    ctx.beginPath(); ctx.arc(Math.sin(i * 7.3) * R * .7, Math.cos(i * 4.1) * R * .1 - k * R * .14, R * .08 * k, 0, 7); ctx.stroke();
+  }
+  ctx.restore();
+
+  if (potShow > .9) {
+    if (t - bubbleTime > .22) { bubbleTime = t + rand(0, .2); sound.bubble(); }
+    if (Math.random() < .12) wisp(x + rand(-R * .7, R * .7), y, R * .5);
+  }
+}
+
+// ================= อนุภาค =================
+let sparks = [], wisps = [];
+function burst(x, y, n, color, speed = 500) {
+  const u = canvas.height / 720;
+  for (let i = 0; i < n && sparks.length < 400; i++) {
+    const a = rand(0, 7), v = rand(60, speed) * u;
+    sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rand(.5, 1.3), size: rand(2, 6) * u, color });
+  }
+}
+function wisp(x, y, size) { if (wisps.length < 90) wisps.push({ x, y, size, life: 2, vx: rand(-12, 12) }); }
+function drawParticles(dt) {
+  wisps = wisps.filter(w => (w.life -= dt) > 0);
+  for (const w of wisps) {
+    w.x += w.vx * dt; w.y -= 45 * dt; w.size *= 1 + dt * .4;
+    ctx.globalAlpha = Math.min(.45, w.life * .3);
+    ctx.drawImage(puff, w.x - w.size / 2, w.y - w.size / 2, w.size, w.size);
+  }
+  ctx.globalAlpha = 1;
+  sparks = sparks.filter(p => (p.life -= dt) > 0);
+  for (const p of sparks) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 120 * dt;
+    ctx.globalAlpha = Math.min(1, p.life * 1.5);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ================= ลำดับเกม =================
+let S;
+function reset() {
+  S = { name: "summon", time: 0, hold: 0, item: THINGS[Math.random() * THINGS.length | 0], at: { x: 0, y: 0 }, size: 0,
+        ready: false, shards: [], pile: { x: 0, y: 0 }, index: 0, carrying: false, fall: null,
+        rounds: 0, side: 0, high: 1, tip: null, stirSound: 0, holder: null, holderSeen: -9, trail: [] };
+  liquidGoal = [60, 150, 90];
+  smokeCtx.clearRect(0, 0, smokeLayer.width, smokeLayer.height);
+  sparks = []; wisps = [];
+}
+reset();
+
+function go(name) { S.name = name; S.time = 0; S.hold = 0; }
+const say = text => { if ($("step").textContent !== text) $("step").textContent = text; };
+const itemSize = () => Math.min(canvas.height * .28, canvas.width * .28);
+
+function doSummon(at, pose) {
+  S.at = { x: at.x, y: at.y }; S.size = itemSize(); S.ready = pose !== "fist";   // เสกด้วยกำปั้น ต้องแบก่อนค่อยกำ
+  sound.summon(); burst(at.x, at.y, 80, "#ffe9a8");
+  go("break");
+}
+function doBreak() {
+  const { R } = pot();
+  S.shards = makeShards(S.item.img);
+  S.pile = { x: clamp(canvas.width / 2 - R * 2.4, S.size * .45, canvas.width), y: canvas.height * .72 };
+  sound.shatter(); burst(S.at.x, S.at.y, 90, "#fff3d6", 800);
+  go("cauldron");
+}
+function dropIngredient(from) {
+  S.carrying = false;
+  S.fall = { x: from.x, y: from.y, t: 0 };
+}
+function splash() {
+  const { x, y, R } = pot(), ing = INGREDIENTS[S.index];
+  liquidGoal = ing.color;
+  sound.plop();
+  burst(x, y - R * .1, 50, `rgb(${ing.color})`, 380);
+  for (let i = 0; i < 8; i++) wisp(x + rand(-R * .6, R * .6), y, R * .8);
+  S.fall = null;
+  if (++S.index === INGREDIENTS.length) { liquidGoal = [130, 90, 220]; go("stir"); } else go("add");
+}
+function doRepair() {
+  sound.repair();
+  const { x, y } = pot();
+  S.from = S.holder ? { ...S.holder } : { x, y: y - S.size };
+  go("repair");
+}
+
+function overPot(p) {
+  const { x, y, R } = pot();
+  return Math.abs(p.x - x) < R * 1.2 && p.y > y - R * 1.5 && p.y < y + R * .8;
+}
+
+function chargeRing(p, k, r) {
+  ctx.strokeStyle = "#ffe08a"; ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.arc(p.x, p.y, r, -Math.PI / 2, -Math.PI / 2 + k * Math.PI * 2); ctx.stroke();
+}
+
+function nearest(list, p) { return list.slice().sort((a, b) => dist(a.center, p) - dist(b.center, p))[0]; }
+
+function smokeTo(tip) {
+  const { R } = pot(), size = R * .55;
+  const from = S.tip && dist(S.tip, tip) < R * 2.5 ? S.tip : tip;
+  const steps = Math.max(1, Math.ceil(dist(from, tip) / (size * .2)));
+  smokeCtx.globalAlpha = .22;
+  for (let i = 1; i <= steps; i++) {
+    const x = from.x + (tip.x - from.x) * i / steps, y = from.y + (tip.y - from.y) * i / steps;
+    const s = size * rand(.7, 1.2);
+    smokeCtx.drawImage(puff, x - s / 2 + rand(-4, 4), y - s / 2 + rand(-4, 4), s, s);
+    if (S.trail.length < 500) S.trail.push({ x, y });
+  }
+  S.tip = { x: tip.x, y: tip.y };
+}
+
+function stir(t, dt) {
+  const P = pot();
+  const near = h => Math.abs(h.tip.x - P.x) < P.R * 2.2 && h.tip.y < P.y + P.R * .7;
+  const stirrer = hands.filter(h => h.pose === "point" && near(h)).sort((a, b) => Math.abs(a.tip.x - P.x) - Math.abs(b.tip.x - P.x))[0];
+  const holder = nearest(hands.filter(h => h !== stirrer), S.holder ?? S.pile);
+  if (holder) { S.holder = { x: holder.center.x, y: holder.center.y }; S.holderSeen = t; }
+  const holding = t - S.holderSeen < 1;
+
+  // เส้นบอกจุดพอดี
+  ctx.save();
+  ctx.setLineDash([16, 12]); ctx.lineWidth = 4; ctx.strokeStyle = "#ffe08a";
+  ctx.beginPath(); ctx.moveTo(P.x - P.R * 1.4, P.top); ctx.lineTo(P.x + P.R * 1.4, P.top); ctx.stroke();
+  ctx.restore();
+
+  if (!stirrer || !holding) {
+    S.tip = null;
+    say(!holding ? "มือหนึ่งยกขึ้นมาถือของที่พัง 🤲" : "อีกมือชี้นิ้ว ☝️ เหนือหม้อ แล้ววนซ้ายขวาขึ้นไปเรื่อย ๆ");
+    return;
+  }
+  smokeTo(stirrer.tip);
+
+  // นับรอบจากการข้ามแกนกลางหม้อไปมา
+  const side = stirrer.tip.x > P.x + P.R * .25 ? 1 : stirrer.tip.x < P.x - P.R * .25 ? -1 : 0;
+  if (side && side !== S.side) {
+    if (S.side) { S.rounds += .5; sound.stir(clamp(S.rounds / 3, 0, 1)); }
+    S.side = side;
+  }
+  S.high = Math.min(S.high, clamp((stirrer.tip.y - P.top) / (P.y - P.top), 0, 1));
+  burst(stirrer.tip.x, stirrer.tip.y, 1, "#e9ddff", 100);
+
+  if (S.rounds >= 3 && S.high <= .04) { sound.ready(); burst(P.x, P.top, 100, "#ffe08a"); go("ready"); return; }
+  say(S.rounds >= 3 ? "ครบรอบแล้ว ยกนิ้วขึ้นให้ถึงเส้นทอง ⬆️" : `วนขึ้นไปเรื่อย ๆ · รอบ ${Math.floor(S.rounds)}/3`);
+}
+
+function update(t, dt) {
+  const P = pot(), first = hands[0];
+  S.time += dt;
+  potShow = clamp(potShow + (["summon", "break"].includes(S.name) ? -dt * 3 : dt * 1.2), 0, 1);
+
+  // ควันที่วนไว้ ค้างอยู่จนกว่าจะซ่อมเสร็จ
+  const smokeAlpha = S.name === "repair" ? clamp(1 - S.time / 1.4, 0, 1) : S.name === "done" ? 0 : 1;
+  if (potShow) drawPot(t, dt);
+  if (smokeAlpha) {
+    ctx.globalAlpha = smokeAlpha;
+    ctx.drawImage(smokeLayer, 0, 0);
+    ctx.globalAlpha = 1;
+    if (S.trail.length && Math.random() < .3) { const q = S.trail[Math.random() * S.trail.length | 0]; wisp(q.x, q.y, P.R * .35); }
+  }
+
+  const piledUp = ["add", "stir", "ready"].includes(S.name);
+  if (piledUp) {
+    const at = S.name !== "add" && S.holder ? S.holder : S.pile;
+    drawShards(S.item.img, S.shards, at.x, at.y, S.size * 1.25, 1, 1);
+  }
+
+  if (S.name === "summon") {
+    say("ขั้น 1 · ยกมือท่าไหนก็ได้ค้างไว้ เพื่อเสกของ ✨");
+    S.hold = first ? S.hold + dt : 0;
+    if (first) { chargeRing(first.center, clamp(S.hold / 1.4, 0, 1), first.size * 1.2); burst(first.center.x, first.center.y, 1, "#ffe9a8", 160); }
+    if (S.hold > 1.4) doSummon({ x: first.center.x, y: first.center.y - first.size }, first.pose);
+
+  } else if (S.name === "break") {
+    say(`ได้${S.item.name}แล้ว! · ขั้น 2 · ${S.ready ? "กำมือ ✊ เพื่อทำลาย" : "แบมือก่อน แล้วกำ ✊"}`);
+    const h = nearest(hands, S.at);
+    if (h) { const k = Math.min(1, dt * 12); S.at.x += (h.center.x - S.at.x) * k; S.at.y += (h.center.y - h.size - S.at.y) * k; }
+    const pop = Math.min(1, S.time * 3), size = S.size * (pop + Math.sin(pop * Math.PI) * .15);
+    ctx.drawImage(S.item.img, S.at.x - size / 2, S.at.y - size / 2 + Math.sin(t * 3) * 6, size, size);
+    const fist = hands.some(h => h.pose === "fist");
+    if (!fist) S.ready = true;
+    S.hold = fist && S.ready && S.time > .6 ? S.hold + dt : 0;
+    if (S.hold > .3) doBreak();
+
+  } else if (S.name === "cauldron") {
+    say("แตกแล้ว! หม้อต้มยากำลังมา 🫕");
+    const fly = clamp(S.time / .6, 0, 1), settle = clamp((S.time - .9) / .8, 0, 1);
+    drawShards(S.item.img, S.shards, S.at.x + (S.pile.x - S.at.x) * settle, S.at.y + (S.pile.y - S.at.y) * settle, S.size, fly, settle);
+    if (S.time > .9 && !S.hold) { S.hold = 1; sound.cauldron(); }
+    if (S.time > 2) go("add");
+
+  } else if (S.name === "add") {
+    const ing = INGREDIENTS[S.index], size = S.size * .85;
+    if (S.fall) {
+      const f = S.fall;
+      f.t += dt * 2.2;
+      const k = Math.min(1, f.t), x = f.x + (P.x - f.x) * k, y = f.y + (P.y - f.y) * k * k;
+      ctx.drawImage(ing.img, x - size / 2 * (1 - k * .5), y - size / 2 * (1 - k * .5), size * (1 - k * .5), size * (1 - k * .5));
+      if (f.t >= 1) splash();
+    } else if (!S.carrying) {
+      say(`ขั้น 3 · ยกมือนอกหม้อค้างไว้ เพื่อเสก "${ing.name}" (${S.index + 1}/3)`);
+      const h = S.time > .6 && hands.find(h => !overPot(h.center));
+      S.hold = h ? S.hold + dt : 0;
+      if (h) chargeRing(h.center, clamp(S.hold / 1, 0, 1), h.size * 1.2);
+      if (S.hold > 1) { S.carrying = true; S.at = { x: h.center.x, y: h.center.y }; sound.summon(); burst(h.center.x, h.center.y, 50, "#ffe9a8"); }
+    } else {
+      say(`ได้${ing.name}แล้ว · เอามือไปเหนือหม้อ เพื่อใส่ลงไป 👇`);
+      const h = nearest(hands, S.at);
+      if (h) S.at = { x: h.center.x, y: h.center.y };
+      ctx.drawImage(ing.img, S.at.x - size / 2, S.at.y - size * .6, size, size);
+      if (h && overPot(h.center)) dropIngredient(S.at);
+    }
+
+  } else if (S.name === "stir") {
+    stir(t, dt);
+
+  } else if (S.name === "ready") {
+    say("ถึงจุดพอดีแล้ว! เอามือที่ถือของพังไปที่หม้อ 🫳");
+    const holder = nearest(hands, S.holder ?? S.pile);
+    if (holder) S.holder = { x: holder.center.x, y: holder.center.y };
+    ctx.strokeStyle = "#ffe08a"; ctx.lineWidth = 5; ctx.globalAlpha = .6 + Math.sin(t * 6) * .4;
+    ctx.beginPath(); ctx.ellipse(P.x, P.y, P.R * 1.25, P.R * .42, 0, 0, 7); ctx.stroke();
+    ctx.globalAlpha = 1;
+    const dipped = hands.find(h => overPot(h.center));
+    S.hold = S.time > .8 && dipped ? S.hold + dt : 0;
+    if (S.hold > .3) { S.holder = { x: dipped.center.x, y: dipped.center.y }; doRepair(); }
+
+  } else if (S.name === "repair") {
+    say("กำลังซ่อมแซม… ✨");
+    const a = clamp(S.time / .7, 0, 1), b = clamp((S.time - 1) / 1.4, 0, 1), ease = 1 - (1 - b) ** 3;
+    const upY = P.y - S.size * .95;
+    if (S.time < 1) drawShards(S.item.img, S.shards, S.from.x + (P.x - S.from.x) * a, S.from.y + (P.y - S.from.y) * a, S.size * (1 - a * .6), 1, 1);
+    else drawShards(S.item.img, S.shards, P.x, P.y + (upY - P.y) * ease, S.size * (.4 + ease * .6), 1 - ease, 0);
+    for (let i = 0; i < 3; i++) {
+      const q = t * 7 + i * 2.1;
+      burst(P.x + Math.cos(q) * P.R, P.y - ((S.time * .6 + i / 3) % 1) * S.size * 1.5, 2, "#ffe08a", 90);
+    }
+    if (S.time > 2.4) { burst(P.x, upY, 160, "#fff1bd", 800); S.at = { x: P.x, y: upY }; smokeCtx.clearRect(0, 0, smokeLayer.width, smokeLayer.height); S.trail = []; go("done"); }
+
+  } else if (S.name === "done") {
+    say(`ซ่อม${S.item.name}สำเร็จ! 🎉`);
+    const glow = S.size * (1 + Math.sin(t * 4) * .08);
+    ctx.globalAlpha = .6;
+    ctx.drawImage(puff, S.at.x - glow, S.at.y - glow, glow * 2, glow * 2);
+    ctx.globalAlpha = 1;
+    ctx.drawImage(S.item.img, S.at.x - S.size / 2, S.at.y - S.size / 2 + Math.sin(t * 2) * 8, S.size, S.size);
+    if (Math.random() < .4) burst(S.at.x + rand(-S.size, S.size) / 2, S.at.y + rand(-S.size, S.size) / 2, 1, "#ffffff", 60);
+    if (S.time > 7) reset();
+  }
+}
+
+// ================= กล้อง + มือ =================
+function readHand(landmarks) {
+  const p = landmarks.map(l => ({ x: (1 - l.x) * canvas.width, y: l.y * canvas.height }));
+  const up = [[8, 6], [12, 10], [16, 14], [20, 18]].map(([tip, pip]) => dist(p[0], p[tip]) > dist(p[0], p[pip]) * 1.15);
+  const count = up.filter(Boolean).length;
+  const pose = count >= 3 ? "open" : count === 0 ? "fist" : count === 1 && up[0] ? "point" : "other";
+  const center = { x: (p[0].x + p[5].x + p[17].x) / 3, y: (p[0].y + p[5].y + p[17].y) / 3 };
+  return { pose, center, tip: p[8], size: dist(p[0], p[9]) };
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - last) / 1000), t = now / 1000;
+  last = now;
+  if (video.videoWidth) {
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+      reset();
+    }
+    ctx.save(); ctx.translate(canvas.width, 0); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0); ctx.restore();
+    if (detector && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      try {
+        hands = detector.detectForVideo(video, now).landmarks.map(readHand);
+        const names = { open: "แบมือ", fist: "กำมือ", point: "ชี้นิ้ว", other: "ท่าอื่น" };
+        $("status").textContent = hands.length ? "เห็นมือ: " + hands.map(h => names[h.pose]).join(" + ") : "ยังไม่เห็นมือ";
+      } catch (err) { hands = []; $("status").textContent = "จับมือผิดพลาด: " + err.message; }
+    }
+  } else {
+    ctx.fillStyle = "#17120d"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  if (smokeLayer.width !== canvas.width || smokeLayer.height !== canvas.height) {
+    smokeLayer.width = canvas.width; smokeLayer.height = canvas.height;
+  }
+  if (detector) update(t, dt);
+  else if (video.videoWidth && S.name !== "summon") update(t, dt);
+  drawParticles(dt);
+}
+requestAnimationFrame(frame);
+
+// ================= ปุ่ม =================
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  ensureAudio();
+  say("กำลังเปิดกล้อง…");
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" } });
+    await video.play();
+  } catch (err) {
+    say("เปิดกล้องไม่ได้ เช็กสิทธิ์กล้องแล้วลองใหม่"); $("status").textContent = err.message;
+    $("start").disabled = false;
+    return;
+  }
+  $("start").hidden = true;
+  $("rec").disabled = !window.MediaRecorder;
+  say("กำลังโหลดตัวจับมือ รอสักครู่…");
+  try {
+    const vision = await import(CDN + "/vision_bundle.mjs");
+    const files = await vision.FilesetResolver.forVisionTasks(CDN + "/wasm");
+    detector = await vision.HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: HAND_MODEL, delegate: "CPU" }, runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: .3, minHandPresenceConfidence: .3, minTrackingConfidence: .3
+    });
+    reset();
+  } catch (err) {
+    console.warn(err);
+    say("โหลดตัวจับมือไม่สำเร็จ เช็กเน็ตแล้วรีเฟรช"); $("status").textContent = err.message;
+  }
+};
+
+$("again").onclick = () => { ensureAudio(); reset(); };
+$("skip").onclick = () => {
+  if (!video.videoWidth) return;
+  ensureAudio();
+  const P = pot(), mid = { x: canvas.width / 2, y: canvas.height * .4 };
+  if (S.name === "summon") doSummon(mid);
+  else if (S.name === "break") doBreak();
+  else if (S.name === "cauldron") go("add");
+  else if (S.name === "add" && !S.fall) { S.carrying = false; dropIngredient({ x: P.x, y: P.y - P.R * 2 }); }
+  else if (S.name === "stir") { sound.ready(); go("ready"); }
+  else if (S.name === "ready") doRepair();
+  else if (S.name === "done") reset();
+};
+
+$("rec").onclick = () => {
+  if (recorder?.state === "recording") { recorder.stop(); return; }
+  ensureAudio();
+  const stream = canvas.captureStream(30);
+  audioOut?.stream.getAudioTracks().forEach(track => stream.addTrack(track));
+  const type = ["video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(m => MediaRecorder.isTypeSupported(m));
+  const chunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 8_000_000 });
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    const link = $("save");
+    if (link.href) URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(new Blob(chunks, { type: recorder.mimeType }));
+    link.download = "repair-spell-" + Date.now() + (recorder.mimeType.includes("mp4") ? ".mp4" : ".webm");
+    link.hidden = false;
+    $("rec").textContent = "● อัดคลิป"; $("rec").classList.remove("on");
+  };
+  recorder.start();
+  $("save").hidden = true;
+  $("rec").textContent = "■ หยุดอัด"; $("rec").classList.add("on");
+};
+</script>
+</body>
+</html>
