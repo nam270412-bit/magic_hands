@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>มือเวทมนตร์</title>
+<style>
+  :root{--bg:#0d0b16;--panel:#191528;--fg:#f1edff;--dim:#a49dc0;--accent:#9d7bff;--rec:#ff4d67}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,"Noto Sans Thai",sans-serif}
+  body{display:flex;flex-direction:column}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:8px}
+  canvas{max-width:100%;max-height:100%;background:#000;border-radius:10px;touch-action:none}
+  #bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:10px 16px;background:var(--panel)}
+  button,select,a.btn{font:inherit;color:var(--fg);background:#2a2440;border:1px solid #463d68;border-radius:8px;padding:9px 16px;cursor:pointer;text-decoration:none}
+  button:disabled{opacity:.4;cursor:default}
+  #start{background:var(--accent);border-color:var(--accent);color:#120d24;font-weight:700}
+  #rec.on{background:var(--rec);border-color:var(--rec)}
+  #seen{width:100%;text-align:center;font-size:18px;font-weight:700}
+  #status{width:100%;text-align:center;color:var(--dim);font-size:14px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="view" width="1280" height="720"></canvas></div>
+<div id="bar">
+  <button id="start">เปิดกล้อง</button>
+  <select id="element" aria-label="ธาตุเวทมนตร์">
+    <option value="arcane">เวทม่วง</option>
+    <option value="fire">ไฟ</option>
+    <option value="ice">น้ำแข็ง</option>
+    <option value="nature">ธรรมชาติ</option>
+  </select>
+  <button id="wing">🪽 กางปีก</button>
+  <button id="fly">🦋 ผีเสื้อ</button>
+  <button id="rec" disabled>● อัดคลิป</button>
+  <a id="save" class="btn" hidden>บันทึกคลิปลงเครื่อง</a>
+  <div id="seen"></div>
+  <div id="status">รุ่น 5 · ชู 2 นิ้ว = แทมบูรีนผีเสื้อ · ประกบสองมือ = ปีกเวท · กด "เปิดกล้อง" แล้วกดอนุญาต · แบมือ = วงเวท · กำมือแล้วแบ = ปล่อยพลัง · ชี้นิ้ว = วาดแสง · แบสองมือ = สายฟ้า</div>
+</div>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
+
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+const $ = id => document.getElementById(id);
+const video = document.createElement("video");
+video.muted = true;
+video.playsInline = true;
+
+const PALETTE = {
+  arcane: ["#b48cff", "#6f4bff", "#f0e6ff"],
+  fire:   ["#ff9a3c", "#ff3d1f", "#fff0b8"],
+  ice:    ["#7fe3ff", "#2f8bff", "#eefcff"],
+  nature: ["#8dff9a", "#18c98a", "#f2ffd6"],
+};
+const colors = () => PALETTE[$("element").value];
+
+let detector = null, mic = null, recorder = null;
+let hands = [], lastVideoTime = -1, last = performance.now();
+let particles = [], waves = [];
+const charge = [0, 0];
+let pointer = null;
+
+// ---------- กล้องและตัวจับมือ ----------
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try { audio ??= new AudioContext(); audio.resume(); } catch { audio = null; }
+  $("status").textContent = "กำลังเปิดกล้อง…";
+  try {
+    if (!navigator.mediaDevices) throw new Error("เบราว์เซอร์นี้ไม่ให้ใช้กล้อง");
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }
+    });
+    await video.play();
+  } catch (err) {
+    $("status").textContent = "เปิดกล้องไม่ได้: " + err.message + " (เช็กสิทธิ์กล้อง และปิดแอปอื่นที่ใช้กล้องอยู่)";
+    $("start").disabled = false;
+    return;
+  }
+  try { mic = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { mic = null; }
+  $("start").hidden = true;
+  if (audio && mic) {
+    audioOut = audio.createMediaStreamDestination();
+    audio.createMediaStreamSource(mic).connect(audioOut);
+  } else if (audio) audioOut = audio.createMediaStreamDestination();
+  $("rec").disabled = !window.MediaRecorder;
+  $("status").textContent = "กำลังโหลดตัวจับมือ (ครั้งแรกต้องต่อเน็ต)…";
+  try {
+    const vision = await import(CDN + "/vision_bundle.mjs");
+    const files = await vision.FilesetResolver.forVisionTasks(CDN + "/wasm");
+    detector = await vision.HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate: "CPU" }, runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: 0.3, minHandPresenceConfidence: 0.3, minTrackingConfidence: 0.3
+    });
+    vision.FaceDetector.createFromOptions(files, {
+      baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" }, runningMode: "VIDEO"
+    }).then(d => faceDetector = d).catch(err => console.warn(err));
+    $("status").textContent = "พร้อมแล้ว · ชู 2 นิ้วแล้วเขย่า = ผีเสื้อ · ประกบสองมือ = ปีกเวท · แบมือ · กำมือแล้วแบ · ชี้นิ้ว · แบสองมือ";
+  } catch (err) {
+    console.warn(err);
+    $("status").textContent = "โหลดตัวจับมือไม่สำเร็จ ลองเช็กเน็ตแล้วรีเฟรช (ตอนนี้แตะค้างบนภาพแทนมือได้) · " + err.message;
+  }
+};
+
+// ใช้เมาส์/นิ้วแตะแทนมือ เมื่อไม่มีตัวจับมือ
+function setPointer(e) {
+  const r = canvas.getBoundingClientRect();
+  pointer = { x: (e.clientX - r.left) / r.width * canvas.width, y: (e.clientY - r.top) / r.height * canvas.height };
+}
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); setPointer(e); };
+canvas.onpointermove = e => { if (pointer) setPointer(e); };
+canvas.onpointerup = canvas.onpointercancel = () => { pointer = null; };
+
+$("wing").onclick = () => transform({ x: canvas.width / 2, y: canvas.height * .55 });
+
+$("fly").onclick = () => { audio?.resume(); burst(canvas.width / 2, canvas.height * .6, canvas.height * .14, 20); };
+
+// ---------- อ่านท่ามือ ----------
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function readHand(landmarks) {
+  // กลับซ้ายขวาให้เหมือนส่องกระจก
+  const p = landmarks.map(l => ({ x: (1 - l.x) * canvas.width, y: l.y * canvas.height }));
+  const wrist = p[0];
+  const up = [[8, 6], [12, 10], [16, 14], [20, 18]].map(([tip, pip]) => dist(wrist, p[tip]) > dist(wrist, p[pip]) * 1.15);
+  const count = up.filter(Boolean).length;
+  let pose = "other";
+  if (count >= 3) pose = "open";
+  else if (count === 0) pose = "fist";
+  else if (count === 1 && up[0]) pose = "point";
+  else if (count === 2 && up[0] && up[1]) pose = "peace";
+  const center = { x: (p[0].x + p[5].x + p[17].x) / 3, y: (p[0].y + p[5].y + p[17].y) / 3 };
+  return { pose, center, tip: p[8], size: dist(p[0], p[9]) };
+}
+
+// ---------- เอฟเฟกต์ ----------
+function spark(x, y, vx, vy, life, size) {
+  if (particles.length > 900) return;
+  particles.push({ x, y, vx, vy, life, max: life, size, color: colors()[Math.random() * 3 | 0] });
+}
+
+function magicCircle(x, y, r, t) {
+  const [main, deep, light] = colors();
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.shadowColor = deep;
+  ctx.shadowBlur = 25;
+
+  const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.3);
+  glow.addColorStop(0, main + "66");
+  glow.addColorStop(1, main + "00");
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(0, 0, r * 1.3, 0, 7); ctx.fill();
+
+  ctx.strokeStyle = main;
+  ctx.lineWidth = Math.max(2, r * .025);
+  for (const k of [1, .88, .45]) { ctx.beginPath(); ctx.arc(0, 0, r * k, 0, 7); ctx.stroke(); }
+
+  ctx.rotate(t * .9);
+  ctx.strokeStyle = light;
+  for (let tri = 0; tri < 2; tri++) {
+    ctx.beginPath();
+    for (let i = 0; i < 3; i++) {
+      const a = tri * Math.PI / 3 + i * Math.PI * 2 / 3;
+      ctx.lineTo(Math.cos(a) * r * .86, Math.sin(a) * r * .86);
+    }
+    ctx.closePath(); ctx.stroke();
+  }
+
+  ctx.rotate(-t * 2.2);
+  ctx.fillStyle = light;
+  ctx.font = `${r * .13}px serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const runes = "ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃᛇᛈᛉᛊᛏᛒᛖᛗ";
+  for (let i = 0; i < runes.length; i++) {
+    ctx.save();
+    ctx.rotate(i / runes.length * Math.PI * 2);
+    ctx.fillText(runes[i], 0, -r * .94);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function orb(x, y, r) {
+  const [main, deep, light] = colors();
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, light);
+  g.addColorStop(.35, main);
+  g.addColorStop(1, deep + "00");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+}
+
+function lightning(a, b) {
+  const [main, deep, light] = colors();
+  const len = dist(a, b);
+  ctx.save();
+  ctx.shadowColor = deep;
+  ctx.shadowBlur = 20;
+  for (const [color, width] of [[main, 7], [light, 2.5], [main, 2]]) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    for (let i = 1; i < 14; i++) {
+      const k = i / 14, j = Math.sin(k * Math.PI) * len * .09;
+      ctx.lineTo(a.x + (b.x - a.x) * k + (Math.random() - .5) * j, a.y + (b.y - a.y) * k + (Math.random() - .5) * j);
+    }
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function release(h, power) {
+  waves.push({ x: h.center.x, y: h.center.y, r: h.size, life: 1, power });
+  for (let i = 0; i < 80 + power * 150; i++) {
+    const a = Math.random() * 7, v = 150 + Math.random() * 700 * (.4 + power);
+    spark(h.center.x, h.center.y, Math.cos(a) * v, Math.sin(a) * v, .5 + Math.random() * .8, 3 + Math.random() * 7);
+  }
+}
+
+function castHand(h, i, t, dt) {
+  const { center: c, size: s } = h;
+  if (h.pose === "fist") {
+    charge[i] = Math.min(1, charge[i] + dt / 1.5);
+    orb(c.x, c.y, s * (.5 + charge[i] * .9) * (1 + Math.sin(t * 25) * .05));
+    for (let n = 0; n < 3; n++) {
+      const a = Math.random() * 7, r = s * 2;
+      spark(c.x + Math.cos(a) * r, c.y + Math.sin(a) * r, -Math.cos(a) * r * 2.5, -Math.sin(a) * r * 2.5, .4, 4);
+    }
+    return;
+  }
+  if (h.pose === "open") {
+    if (charge[i] > .25) release(h, charge[i]);
+    magicCircle(c.x, c.y, s * 1.5, t);
+    for (let n = 0; n < 3; n++)
+      spark(c.x + (Math.random() - .5) * s * 2.5, c.y + (Math.random() - .5) * s, (Math.random() - .5) * 60, -80 - Math.random() * 200, .9, 3 + Math.random() * 4);
+  }
+  if (h.pose === "point") {
+    orb(h.tip.x, h.tip.y, s * .45);
+    for (let n = 0; n < 8; n++)
+      spark(h.tip.x, h.tip.y, (Math.random() - .5) * 80, (Math.random() - .5) * 80, 1.4, 3 + Math.random() * 5);
+  }
+  charge[i] = 0;
+}
+
+// ---------- แปลงร่าง: แสงคลุมตัว + ปีกเวท ----------
+const wings = { hold: 0, grow: 0, flash: 0, x: 0, y: 0, s: 0 };
+let face = null, faceDetector = null, lastPair = null, frameNo = 0;
+
+function transform(spot) {
+  if (wings.hold <= 0) {
+    wings.flash = 1;
+    wings.x = spot.x; wings.y = spot.y; wings.s = Math.min(canvas.height * .16, canvas.width * .11);
+    waves.push({ x: spot.x, y: spot.y, r: 20, life: 1, power: 1 });
+    for (let i = 0; i < 180; i++) {
+      const a = Math.random() * 7, v = 100 + Math.random() * 700;
+      spark(spot.x, spot.y, Math.cos(a) * v, Math.sin(a) * v, .6 + Math.random(), 3 + Math.random() * 7);
+    }
+  }
+  wings.hold = 12; // ปีกค้างอยู่ 12 วินาที
+}
+
+// มือประกบกันแล้วกล้องมักเห็นเหลือข้างเดียว จึงจำตำแหน่งสองมือล่าสุดไว้ด้วย
+function handsTogether(active, t) {
+  if (active.length === 2) {
+    const [a, b] = active, size = (a.size + b.size) / 2, gap = dist(a.center, b.center);
+    const mid = { x: (a.center.x + b.center.x) / 2, y: (a.center.y + b.center.y) / 2 };
+    lastPair = { t, size, gap, mid };
+    return gap < size * 1.5 ? mid : null;
+  }
+  if (lastPair && t - lastPair.t < .6 && lastPair.gap < lastPair.size * 2.6 &&
+      (!active.length || dist(active[0].center, lastPair.mid) < lastPair.size * 1.8)) return lastPair.mid;
+  return null;
+}
+
+function feather(x, y, angle, len, width) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const tx = x + c * len, ty = y + s * len, mx = x + c * len * .55, my = y + s * len * .55;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.quadraticCurveTo(mx + s * width, my - c * width, tx, ty);
+  ctx.quadraticCurveTo(mx - s * width, my + c * width, x, y);
+  ctx.fill();
+  ctx.stroke();
+}
+
+function wing(side, s, t) {
+  const [main, deep, light] = colors();
+  const bone = u => ({ x: 2 * u * (1 - u) * 1.1 * s + u * u * 2.7 * s, y: -2 * u * (1 - u) * 1.9 * s - u * u * 1.4 * s });
+  ctx.save();
+  ctx.scale(side, 1);
+  ctx.translate(s * .45, 0);
+  ctx.rotate(Math.sin(t * 2.4) * .1 + (1 - wings.grow) * .9);
+  const g = ctx.createLinearGradient(0, 0, s * 3.2, s * .5);
+  g.addColorStop(0, light);
+  g.addColorStop(.45, main);
+  g.addColorStop(1, deep);
+  ctx.fillStyle = g;
+  ctx.strokeStyle = light;
+  ctx.lineWidth = 1.5;
+  for (const [n, length, alpha] of [[15, 1, .55], [13, .65, .6], [11, .36, .7]]) {
+    ctx.globalAlpha = alpha * Math.min(1, wings.grow);
+    for (let i = n - 1; i >= 0; i--) {
+      const u = i / (n - 1), p = bone(u), len = s * (1.2 + 1.5 * u) * length;
+      feather(p.x, p.y, 1.75 - 1.7 * u + Math.sin(t * 3 + i * .5) * .025, len, len * .14);
+    }
+  }
+  ctx.globalAlpha = Math.min(1, wings.grow);
+  ctx.shadowColor = main;
+  ctx.shadowBlur = 25;
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(s * 1.1, -s * 1.9, s * 2.7, -s * 1.4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTransform(t, dt) {
+  wings.hold -= dt;
+  wings.grow = Math.max(0, Math.min(1, wings.grow + (wings.hold > 0 ? dt / 1.4 : -dt)));
+  if (!wings.grow) return;
+  const [main, deep, light] = colors();
+
+  // เกาะตามใบหน้า ถ้ามองเห็น
+  if (face) {
+    const k = Math.min(1, dt * 10);
+    wings.x += (face.x - wings.x) * k;
+    wings.y += (face.y + face.h * 1.25 - wings.y) * k;
+    wings.s += (Math.min(Math.max(face.w, canvas.height * .08), canvas.height * .2, canvas.width * .12) - wings.s) * k;
+  }
+  const { x, y, s } = wings;
+  const alpha = Math.min(1, wings.grow * 2);
+
+  ctx.save();
+  ctx.globalCompositeOperation = "source-over";
+  ctx.translate(x, y);
+  wing(1, s * (.25 + .75 * wings.grow), t);
+  wing(-1, s * (.25 + .75 * wings.grow), t);
+  ctx.restore();
+
+  // แสงคลุมตัว และวงแสงวนขึ้นรอบตัว
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y + s * .5);
+  ctx.save();
+  ctx.scale(s * 1.7, s * 2.8);
+  const aura = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+  aura.addColorStop(0, light + "22");
+  aura.addColorStop(.6, main + "44");
+  aura.addColorStop(1, deep + "00");
+  ctx.fillStyle = aura;
+  ctx.beginPath(); ctx.arc(0, 0, 1, 0, 7); ctx.fill();
+  ctx.restore();
+  ctx.shadowColor = deep;
+  ctx.shadowBlur = 18;
+  ctx.strokeStyle = light;
+  for (let i = 0; i < 3; i++) {
+    const k = (t * .45 + i / 3) % 1;
+    ctx.globalAlpha = alpha * Math.sin(k * Math.PI);
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.ellipse(0, s * 2.4 - k * s * 4.4, s * 1.35, s * .32, 0, t * 5 + i * 2, t * 5 + i * 2 + 4.5);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  for (let n = 0; n < 3; n++)
+    spark(x + (Math.random() - .5) * s * 3, y + Math.random() * s * 2.5, (Math.random() - .5) * 50, -100 - Math.random() * 180, 1.1, 3 + Math.random() * 4);
+
+  if (wings.flash > 0) {
+    ctx.save();
+    ctx.globalAlpha = wings.flash * .7;
+    ctx.fillStyle = light;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+    wings.flash -= dt * 2.5;
+  }
+}
+
+// ---------- แทมบูรีนผีเสื้อ ----------
+const tamb = { time: 0, x: 0, y: 0, s: 0, trail: [], cool: 0, tilt: 0, seen: 0 };
+let flies = [], audio = null, audioOut = null;
+
+function jingle() {
+  if (!audio) return;
+  const now = audio.currentTime;
+  for (const f of [5200, 6700, 7900, 9400]) {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = "square";
+    o.frequency.value = f * (.97 + Math.random() * .06);
+    g.gain.setValueAtTime(.035, now);
+    g.gain.exponentialRampToValueAtTime(.0001, now + .22);
+    o.connect(g);
+    g.connect(audio.destination);
+    if (audioOut) g.connect(audioOut);   // ให้เสียงติดไปในคลิปด้วย
+    o.start(now);
+    o.stop(now + .23);
+  }
+}
+
+function burst(x, y, size, n) {
+  for (let i = 0; i < n && flies.length < 70; i++) {
+    const a = -Math.PI / 2 + (Math.random() - .5) * 4.2, v = 220 + Math.random() * 380;
+    flies.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, size: size * (.18 + Math.random() * .18),
+      life: 2 + Math.random(), phase: Math.random() * 7, color: colors()[i % 2] });
+  }
+  jingle();
+}
+
+function summon(x, y, s) {
+  if (tamb.time <= 0) { tamb.x = x; tamb.y = y; tamb.s = s; tamb.trail = []; burst(x, y, s, 10); tamb.cool = .5; }
+  tamb.time = 8;
+}
+
+// คืนค่ามือที่ถือแทมบูรีนอยู่ เพื่อไม่ให้เอฟเฟกต์อื่นทับ
+function updateTambourine(active, t, dt) {
+  const peace = active.find(h => h.pose === "peace");
+  if (peace) summon(peace.center.x, peace.center.y, peace.size);
+  if (tamb.time <= 0) return null;
+  tamb.time -= dt;
+  tamb.cool -= dt;
+  const holder = active.slice().sort((a, b) => dist(a.center, tamb) - dist(b.center, tamb))[0];
+  if (holder) { tamb.x = holder.center.x; tamb.y = holder.center.y; tamb.s = holder.size; tamb.seen = t; }
+  else if (detector && t - tamb.seen > 1) tamb.time = 0;
+
+  tamb.trail.push({ t, x: tamb.x, y: tamb.y });
+  while (t - tamb.trail[0].t > .15) tamb.trail.shift();
+  const old = tamb.trail[0];
+  if (dist(old, tamb) > tamb.s * .55 && tamb.cool <= 0) {
+    tamb.tilt = tamb.x > old.x ? .5 : -.5;
+    burst(tamb.x, tamb.y, tamb.s, 5);
+    tamb.cool = .22;
+  }
+  return holder;
+}
+
+function drawTambourine(t, dt) {
+  const [main, deep, light] = colors();
+  ctx.save();
+  ctx.globalCompositeOperation = "source-over";
+  if (tamb.time > 0) {
+    const r = tamb.s * .85;
+    tamb.tilt *= Math.max(0, 1 - dt * 6);
+    ctx.save();
+    ctx.translate(tamb.x, tamb.y - r * .5);
+    ctx.rotate(tamb.tilt);
+    ctx.shadowColor = main;
+    ctx.shadowBlur = 25;
+    ctx.fillStyle = light + "55";
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.fill();
+    ctx.strokeStyle = deep;
+    ctx.lineWidth = r * .22;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = light;
+    ctx.lineWidth = r * .04;
+    for (const k of [.89, 1.11]) { ctx.beginPath(); ctx.arc(0, 0, r * k, 0, 7); ctx.stroke(); }
+    ctx.fillStyle = "#ffd96a";
+    ctx.strokeStyle = "#a87400";
+    for (let i = 0; i < 7; i++) {
+      const a = i / 7 * Math.PI * 2, wob = Math.sin(t * 20 + i) * Math.abs(tamb.tilt) * r * .08;
+      for (const o of [-.06, .06]) {
+        ctx.beginPath(); ctx.arc(Math.cos(a + o) * r + wob, Math.sin(a + o) * r, r * .13, 0, 7); ctx.fill(); ctx.stroke();
+      }
+    }
+    ctx.fillStyle = main;
+    ctx.beginPath();
+    for (const side of [-1, 1]) {
+      ctx.moveTo(0, r);
+      ctx.quadraticCurveTo(side * r * .8, r * 1.3, side * r * (.45 + Math.sin(t * 4 + side) * .12), r * 2);
+      ctx.quadraticCurveTo(side * r * .35, r * 1.4, 0, r);
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  flies = flies.filter(f => (f.life -= dt) > 0);
+  for (const f of flies) {
+    f.vx = f.vx * (1 - dt) + Math.sin(t * 6 + f.phase) * 500 * dt;
+    f.vy = f.vy * (1 - dt) - 60 * dt;
+    f.x += f.vx * dt;
+    f.y += f.vy * dt;
+    f.size *= 1 + dt * .5;   // ใหญ่ขึ้นเหมือนบินเข้าหากล้อง
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    ctx.rotate(Math.max(-.6, Math.min(.6, f.vx / 600)));
+    ctx.globalAlpha = Math.min(1, f.life);
+    const flap = .25 + Math.abs(Math.sin(t * 14 + f.phase)) * .75, s = f.size;
+    ctx.fillStyle = f.color;
+    ctx.strokeStyle = light;
+    ctx.lineWidth = 2;
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.scale(side * flap, 1);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.bezierCurveTo(s * .3, -s * 1.3, s * 1.5, -s * 1.1, s, -s * .2);
+      ctx.quadraticCurveTo(s * .8, s * .05, 0, 0);
+      ctx.bezierCurveTo(s * 1.2, s * .1, s * .8, s * 1.1, 0, s * .25);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.fillStyle = light;
+    ctx.beginPath(); ctx.ellipse(0, 0, s * .09, s * .45, 0, 0, 7); ctx.fill();
+    ctx.restore();
+    if (Math.random() < .15) spark(f.x, f.y, 0, 40, .6, 4);
+  }
+  ctx.restore();
+}
+
+// ---------- วาดทุกเฟรม ----------
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - last) / 1000), t = now / 1000;
+  last = now;
+
+  if (video.videoWidth) {
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    ctx.save();
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0);
+    ctx.restore();
+    if (detector && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      if (faceDetector && wings.hold > 0 && frameNo++ % 3 === 0) {
+        try {
+          const box = faceDetector.detectForVideo(video, now).detections[0]?.boundingBox;
+          face = box ? { x: canvas.width - box.originX - box.width / 2, y: box.originY + box.height / 2, w: box.width, h: box.height } : null;
+        } catch (err) { console.warn(err); faceDetector = null; face = null; }
+      }
+      try {
+        hands = detector.detectForVideo(video, now).landmarks.map(readHand)
+          .sort((a, b) => a.center.x - b.center.x);
+        const names = { open: "แบมือ", fist: "กำมือ", point: "ชี้นิ้ว", peace: "ชู 2 นิ้ว", other: "ท่าอื่น" };
+        $("seen").textContent = hands.length ? "เห็นมือ: " + hands.map(h => names[h.pose]).join(" + ") : "ยังไม่เห็นมือ";
+      } catch (err) {
+        hands = [];
+        $("seen").textContent = "จับมือผิดพลาด: " + err.message;
+      }
+    }
+  } else {
+    ctx.fillStyle = "#07050e";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  const active = hands.slice();
+  if (!detector && pointer) active.push({ pose: "open", center: pointer, tip: pointer, size: canvas.height * .12 });
+
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  const joined = handsTogether(active, t);
+  if (joined) { transform(joined); charge[0] = charge[1] = 0; $("seen").textContent = "ประกบมือ ✨"; }
+  drawTransform(t, dt);
+  const holder = updateTambourine(active, t, dt);
+  if (!joined) active.forEach((h, i) => { if (h !== holder) castHand(h, i, t, dt); });
+  drawTambourine(t, dt);
+  for (let i = active.length; i < 2; i++) charge[i] = 0;
+  if (!joined && active.length === 2 && active.every(h => h.pose === "open")) lightning(active[0].center, active[1].center);
+
+  particles = particles.filter(p => (p.life -= dt) > 0);
+  for (const p of particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    ctx.globalAlpha = p.life / p.max;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (p.life / p.max), 0, 7); ctx.fill();
+  }
+  waves = waves.filter(w => (w.life -= dt * 1.5) > 0);
+  for (const w of waves) {
+    w.r += dt * 900 * (.5 + w.power);
+    ctx.globalAlpha = w.life;
+    ctx.strokeStyle = colors()[0];
+    ctx.lineWidth = 30 * w.life;
+    ctx.beginPath(); ctx.arc(w.x, w.y, w.r, 0, 7); ctx.stroke();
+  }
+  ctx.restore();
+}
+requestAnimationFrame(frame);
+
+// ---------- อัดคลิป ----------
+$("rec").onclick = () => {
+  if (recorder?.state === "recording") { recorder.stop(); return; }
+  const stream = canvas.captureStream(30);
+  (audioOut?.stream ?? mic)?.getAudioTracks().forEach(track => stream.addTrack(track));
+  const type = ["video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"]
+    .find(m => MediaRecorder.isTypeSupported(m));
+  const chunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 8_000_000 });
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    const blob = new Blob(chunks, { type: recorder.mimeType });
+    const link = $("save");
+    if (link.href) URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(blob);
+    link.download = "magic-" + Date.now() + (recorder.mimeType.includes("mp4") ? ".mp4" : ".webm");
+    link.hidden = false;
+    $("rec").textContent = "● อัดคลิป";
+    $("rec").classList.remove("on");
+  };
+  recorder.start();
+  $("save").hidden = true;
+  $("rec").textContent = "■ หยุดอัด";
+  $("rec").classList.add("on");
+};
+</script>
+</body>
+</html>
