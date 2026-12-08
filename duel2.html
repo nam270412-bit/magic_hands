@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ดวลเวท</title>
+<style>
+  :root{--bg:#0b0a14;--panel:#17152a;--fg:#f2efff;--dim:#a6a0c8;--gold:#ffd166;--rec:#ff4d67}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,"Noto Sans Thai",sans-serif}
+  body{display:flex;flex-direction:column}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:6px}
+  canvas{max-width:100%;max-height:100%;background:#000;border-radius:10px}
+  #bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:8px 16px;background:var(--panel)}
+  button,select,a.btn{font:inherit;color:var(--fg);background:#29254a;border:1px solid #4c4585;border-radius:8px;padding:8px 14px;cursor:pointer;text-decoration:none}
+  button:disabled{opacity:.4}
+  #start,#bot{background:var(--gold);border-color:var(--gold);color:#271a00;font-weight:700}
+  #rec.on{background:var(--rec);border-color:var(--rec)}
+  #status{width:100%;text-align:center;color:var(--dim);font-size:13px}
+  [hidden]{display:none!important}
+  @media (max-width:600px){button,select,a.btn{font-size:13px;padding:7px 10px}#bar{gap:6px;padding:6px 8px}#status{font-size:12px}}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="view" width="1280" height="720"></canvas></div>
+<div id="bar">
+  <button id="start">เปิดกล้อง</button>
+  <button id="bot">🤖 เสกบอท</button>
+  <select id="level" aria-label="ความเก่งของบอท">
+    <option value="easy">บอทง่าย</option>
+    <option value="mid" selected>บอทกลาง</option>
+    <option value="hard">บอทโหด</option>
+  </select>
+  <button id="two">👥 เล่น 2 คน</button>
+  <button id="again">↺ ดวลใหม่</button>
+  <button id="turn">📱 จอ: ตั้ง</button>
+  <button id="rec" disabled>● อัดคลิป</button>
+  <a id="save" class="btn" hidden>บันทึกคลิปลงเครื่อง</a>
+  <div id="status">✋ แบมือ = ยิงลำแสง · ✊ กำมือ = โล่และชาร์จมานา (โดนยิงนาน โล่จะแตก) · ตอนลำแสงชนกัน เขย่ามือแรง ๆ เพื่อดัน</div>
+</div>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+const $ = id => document.getElementById(id);
+const canvas = $("view"), ctx = canvas.getContext("2d");
+const video = document.createElement("video");
+video.muted = true;
+video.playsInline = true;
+
+let detector = null, recorder = null, hands = [], lastVideoTime = -1, last = performance.now();
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ================= แนวจอ =================
+let tall = false, manualTurn = false;
+const unit = () => Math.min(canvas.width, canvas.height) / 720;
+const vertical = () => tall && mode === "bot";   // จอตั้ง + สู้บอท: บอทอยู่บน เราอยู่ล่าง
+function view() {   // ขยายภาพกล้องให้เต็มจอ แล้วตัดส่วนเกิน
+  const k = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+  const w = video.videoWidth * k, h = video.videoHeight * k;
+  return { x: (canvas.width - w) / 2, y: (canvas.height - h) / 2, w, h };
+}
+
+// ================= เสียง =================
+let audio = null, out = null, audioOut = null, noiseBuffer = null, hums = [];
+function ensureAudio() {
+  if (audio) { audio.resume(); return; }
+  try {
+    audio = new AudioContext();
+    out = audio.createDynamicsCompressor();
+    out.connect(audio.destination);
+    audioOut = audio.createMediaStreamDestination();
+    out.connect(audioOut);
+    noiseBuffer = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+    const d = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    hums = [110, 82].map(f => {
+      const o = audio.createOscillator(), lp = audio.createBiquadFilter(), g = audio.createGain();
+      o.type = "sawtooth"; o.frequency.value = f;
+      lp.type = "lowpass"; lp.frequency.value = 900;
+      g.gain.value = 0;
+      o.connect(lp); lp.connect(g); g.connect(out); o.start();
+      return { o, g, f };
+    });
+  } catch (err) { console.warn(err); audio = null; }
+}
+function hum(i, on, push) {
+  const h = hums[i];
+  if (!h) return;
+  h.g.gain.setTargetAtTime(on ? .09 : 0, audio.currentTime, .05);
+  h.o.frequency.setTargetAtTime(h.f * (1 + push), audio.currentTime, .08);
+}
+function tone(freq, { to = freq, vol = .15, dur = .3, delay = 0, type = "sine" } = {}) {
+  if (!audio) return;
+  const t = audio.currentTime + delay, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  o.connect(g); g.connect(out);
+  o.start(t); o.stop(t + dur + .05);
+}
+function noise({ freq = 2000, to = freq, vol = .3, dur = .3, type = "bandpass" } = {}) {
+  if (!audio) return;
+  const t = audio.currentTime, s = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  s.buffer = noiseBuffer; s.loop = true; f.type = type;
+  f.frequency.setValueAtTime(freq, t);
+  f.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  s.connect(f); f.connect(g); g.connect(out);
+  s.start(t); s.stop(t + dur + .05);
+}
+const sound = {
+  count: () => tone(440, { dur: .25, type: "triangle", vol: .25 }),
+  fight: () => { tone(880, { dur: .6, type: "triangle", vol: .3 }); noise({ freq: 500, to: 4000, dur: .5 }); },
+  cast: () => tone(200, { to: 900, dur: .25, type: "square", vol: .08 }),
+  shield: () => { tone(1200, { to: 1800, dur: .35, vol: .1 }); tone(1800, { dur: .35, vol: .06 }); },
+  crackle: () => noise({ freq: rand(2000, 6000), vol: .2, dur: .07 }),
+  boom: () => { tone(120, { to: 35, dur: .8, vol: .6 }); noise({ freq: 1800, to: 100, dur: .7, vol: .5, type: "lowpass" }); },
+  summon: () => { noise({ freq: 100, to: 2500, dur: 1.4, vol: .3 }); tone(55, { to: 220, dur: 1.4, type: "sawtooth", vol: .18 }); },
+  win: () => [523, 659, 784, 1047, 784, 1047, 1319].forEach((f, i) => tone(f, { delay: .3 + i * .14, dur: .5, type: "triangle", vol: .2 })),
+};
+
+// ================= ผู้ดวล =================
+const COLORS = [["#59d8ff", "#1767ff", "#e8fbff"], ["#ff6aa2", "#d1164f", "#fff0f5"]];
+const LEVELS = {
+  easy: { react: 1.1, push: .3, attack: .45, guard: .25, damage: .7 },
+  mid:  { react: .6,  push: .55, attack: .65, guard: .5, damage: 1 },
+  hard: { react: .3,  push: .78, attack: .85, guard: .7, damage: 1.15 },
+};
+const newFighter = () => ({ hp: 100, mana: 100, pose: "none", pos: null, size: 0, seen: -9, energy: 0, empty: false, beam: false, guard: false, reach: 0, stun: 0, flash: 0, was: "none" });
+let fighters = [newFighter(), newFighter()];
+let mode = "none";              // none | bot | two
+let phase = "wait", timer = 0, clash = .5, winner = -1, shake = 0, countShown = 0, crackleTime = 0;
+let sparks = [], rings = [];
+const bot = { summon: 0, think: 0, pose: "none", push: .5 };
+
+function newDuel() {
+  fighters = [newFighter(), newFighter()];
+  phase = "wait"; timer = 0; clash = .5; winner = -1; countShown = 0;
+  bot.think = 0; bot.pose = "none";
+  sparks = []; rings = [];
+}
+
+const home = i => vertical()
+  ? { x: canvas.width * .5, y: canvas.height * (i ? .39 : .76) }
+  : { x: canvas.width * (i ? .76 : .24), y: canvas.height * .58 };
+const names = () => mode === "bot" ? ["คุณ", "บอท"] : ["ผู้เล่น 1", "ผู้เล่น 2"];
+const origin = i => fighters[i].pos ?? home(i);
+
+function burst(x, y, n, color, speed = 600) {
+  const u = unit();
+  for (let i = 0; i < n && sparks.length < 450; i++) {
+    const a = rand(0, 7), v = rand(60, speed) * u;
+    sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rand(.3, 1), size: rand(2, 7) * u, color });
+  }
+}
+const ring = (x, y, color, speed = 900) => rings.push({ x, y, r: 20, life: 1, color, speed });
+
+// ---------- รับท่าจากมือ / บอท ----------
+function applyHand(i, hand, t, dt) {
+  const f = fighters[i];
+  if (hand) {
+    const p = hand.center;
+    const speed = f.pos && t - f.seen < .3 ? dist(f.pos, p) / Math.max(dt, .016) : 0;
+    f.energy += (clamp(speed / (hand.size * 7), 0, 1) - f.energy) * Math.min(1, dt * 4);
+    f.pos = f.pos && t - f.seen < .3 ? { x: f.pos.x + (p.x - f.pos.x) * .6, y: f.pos.y + (p.y - f.pos.y) * .6 } : { x: p.x, y: p.y };
+    f.size = hand.size; f.pose = hand.pose; f.seen = t;
+  } else {
+    f.energy *= 1 - Math.min(1, dt * 3);
+    if (t - f.seen > .25) f.pose = "none";
+  }
+}
+
+function botThink(t, dt) {
+  const me = fighters[1], you = fighters[0], L = LEVELS[$("level").value];
+  me.size = unit() * 72;
+  const spot = vertical() ? { x: canvas.width * .5, y: canvas.height * .39 } : { x: canvas.width * .74, y: canvas.height * .55 };
+  me.pos = { x: spot.x + (vertical() ? Math.sin(t * 1.3) * canvas.width * .08 : 0), y: spot.y + Math.sin(t * 2.2) * unit() * 28 };
+  me.seen = t;
+  bot.think -= dt;
+  if (bot.think <= 0) {
+    bot.think = L.react * rand(.8, 1.6);
+    if (me.empty || me.mana < 18) bot.pose = "fist";
+    else if (you.beam) bot.pose = Math.random() < L.guard && me.mana < 55 ? "fist" : Math.random() < L.attack + .15 ? "open" : "fist";
+    else bot.pose = Math.random() < L.attack ? "open" : "fist";
+    bot.push = clamp(L.push + rand(-.15, .15), 0, 1);
+  }
+  me.pose = phase === "fight" ? bot.pose : "none";
+  me.energy = bot.push;
+}
+
+// ---------- กติกา ----------
+function hurt(i, amount) {
+  const f = fighters[i];
+  f.hp = Math.max(0, f.hp - amount);
+  f.flash = Math.max(f.flash, .5);
+}
+
+function bigHit(i) {
+  const p = origin(i);
+  hurt(i, 20 * damageScale(1 - i));
+  fighters[i].stun = .8;
+  shake = 1;
+  sound.boom();
+  burst(p.x, p.y, 120, COLORS[1 - i][0], 900);
+  ring(p.x, p.y, COLORS[1 - i][2]);
+}
+const damageScale = attacker => mode === "bot" && attacker === 1 ? LEVELS[$("level").value].damage : 1;
+
+function fight(t, dt) {
+  fighters.forEach((f, i) => {
+    f.stun -= dt;
+    if (f.mana <= 0) f.empty = true;
+    if (f.mana >= 25) f.empty = false;
+    f.beam = f.pose === "open" && !f.empty && f.stun <= 0;
+    f.guard = f.pose === "fist" && f.stun <= 0;
+    if (f.beam && f.was !== "beam") sound.cast();
+    if (f.guard && f.was !== "guard") sound.shield();
+    f.was = f.beam ? "beam" : f.guard ? "guard" : "none";
+    f.mana = clamp(f.mana + dt * (f.beam ? -20 : f.guard ? 34 : 12), 0, 100);
+    f.reach = f.beam ? Math.min(1, f.reach + dt * 3.5) : 0;
+  });
+
+  const [a, b] = fighters;
+  if (a.beam && b.beam && a.reach + b.reach > 1) {
+    // ลำแสงปะทะ: ใครเขย่าแรงกว่าดันได้
+    const push = f => .25 + f.energy;
+    clash = clamp(clash + (push(a) - push(b)) * .3 * dt, .08, .92);
+    shake = Math.max(shake, .25);
+    if (t - crackleTime > .06) { crackleTime = t; sound.crackle(); }
+    if (clash >= .9) { bigHit(1); clash = .5; a.reach = 0; }
+    if (clash <= .1) { bigHit(0); clash = .5; b.reach = 0; }
+  } else {
+    clash += (.5 - clash) * Math.min(1, dt * 2);
+    fighters.forEach((f, i) => {
+      const foe = fighters[1 - i];
+      if (!f.beam || f.reach < 1) return;
+      const p = origin(1 - i);
+      if (foe.guard && foe.mana > 0) {
+        foe.mana = Math.max(0, foe.mana - dt * (34 + 26));   // ยกเลิกการชาร์จ แล้วโล่กินมานา
+        hurt(1 - i, dt * 3 * damageScale(i));
+        const q = origin(i), d = dist(p, q) || 1, r = unit() * 135;
+        if (Math.random() < .5) burst(p.x + (q.x - p.x) / d * r, p.y + (q.y - p.y) / d * r, 3, COLORS[1 - i][2], 400);
+      } else {
+        hurt(1 - i, dt * 15 * (1 + f.energy * .5) * damageScale(i));
+        burst(p.x, p.y, 3, COLORS[i][0], 500);
+        if (t - crackleTime > .12) { crackleTime = t; sound.crackle(); }
+      }
+    });
+  }
+
+  const dead = fighters.map(f => f.hp <= 0);
+  if (dead[0] || dead[1]) {
+    winner = dead[0] && dead[1] ? 2 : dead[0] ? 1 : 0;
+    phase = "over"; timer = 0; shake = 1.5;
+    sound.boom(); sound.win();
+    fighters.forEach((f, i) => {
+      f.beam = f.guard = false;
+      if (dead[i]) { const p = origin(i); burst(p.x, p.y, 220, COLORS[1 - i][0], 1100); ring(p.x, p.y, "#fff"); ring(p.x, p.y, COLORS[1 - i][0], 600); }
+    });
+  }
+}
+
+// ================= วาด =================
+function glowLine(points, color, core, width) {
+  ctx.lineJoin = ctx.lineCap = "round";
+  for (const [w, c, a] of [[width * 2.6, color, .22], [width, color, .85], [width * .35, core, 1]]) {
+    ctx.globalAlpha = a; ctx.strokeStyle = c; ctx.lineWidth = w;
+    ctx.beginPath();
+    points.forEach((p, i) => ctx[i ? "lineTo" : "moveTo"](p.x, p.y));
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function jagged(a, b, spread, n = 14) {
+  return Array.from({ length: n + 1 }, (_, i) => {
+    const k = i / n, j = i && i < n ? spread : 0;
+    return { x: a.x + (b.x - a.x) * k + rand(-j, j), y: a.y + (b.y - a.y) * k + rand(-j, j) };
+  });
+}
+
+function orb(p, r, color, core) {
+  const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
+  g.addColorStop(0, core); g.addColorStop(.35, color); g.addColorStop(1, color + "00");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.fill();
+}
+
+function circle(p, r, t, color, core, dir) {
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(t * dir);
+  ctx.strokeStyle = color; ctx.lineWidth = 3;
+  for (const k of [1, .8]) { ctx.beginPath(); ctx.arc(0, 0, r * k, 0, 7); ctx.stroke(); }
+  ctx.strokeStyle = core; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i <= 5; i++) { const a = i * Math.PI * 4 / 5; ctx[i ? "lineTo" : "moveTo"](Math.cos(a) * r * .8, Math.sin(a) * r * .8); }
+  ctx.stroke();
+  for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2; ctx.beginPath(); ctx.arc(Math.cos(a) * r * .9, Math.sin(a) * r * .9, r * .035, 0, 7); ctx.stroke(); }
+  ctx.restore();
+}
+
+function beam(from, to, i, t, u) {
+  const [color, , core] = COLORS[i];
+  const wave = Array.from({ length: 25 }, (_, n) => {
+    const k = n / 24, d = dist(from, to) || 1;
+    const off = Math.sin(k * 18 - t * 30 * (i ? -1 : 1)) * 7 * u * Math.sin(k * Math.PI);
+    return { x: from.x + (to.x - from.x) * k - (to.y - from.y) / d * off, y: from.y + (to.y - from.y) * k + (to.x - from.x) / d * off };
+  });
+  glowLine(wave, color, core, (22 + fighters[i].energy * 18) * u);
+  glowLine(jagged(from, to, 28 * u), color, core, 4 * u);
+  orb(from, 70 * u, color, core);
+}
+
+function drawMagic(t) {
+  const u = unit();
+  fighters.forEach((f, i) => {
+    if (!f.pos || t - f.seen > .4 || mode === "none") return;
+    const [color, , core] = COLORS[i], r = Math.max(f.size * 1.4, 70 * u);
+    circle(f.pos, r, t, color, core, i ? -1.4 : 1.4);
+    if (f.guard) {
+      const foe = origin(1 - i), front = Math.atan2(foe.y - f.pos.y, foe.x - f.pos.x);
+      ctx.save();
+      for (let n = 0; n < 3; n++) {
+        ctx.strokeStyle = n ? color : core;
+        ctx.globalAlpha = .9 - n * .27;
+        ctx.lineWidth = (12 - n * 3) * u;
+        ctx.beginPath();
+        ctx.arc(f.pos.x, f.pos.y, (130 + n * 22 + Math.sin(t * 9 + n) * 5) * u, front - 1.15, front + 1.15);
+        ctx.stroke();
+      }
+      ctx.restore();
+      orb(f.pos, r * .8, color, core);
+    }
+  });
+
+  const [a, b] = fighters, pa = origin(0), pb = origin(1);
+  const along = (from, to, k) => ({ x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k });
+  if (a.beam && b.beam && a.reach + b.reach > 1) {
+    const mid = along(pa, pb, clash);
+    beam(pa, mid, 0, t, u);
+    beam(pb, mid, 1, t, u);
+    orb(mid, (110 + Math.sin(t * 40) * 18) * u, "#ffd166", "#ffffff");
+    for (let n = 0; n < 7; n++) {
+      const q = rand(0, 7), r = rand(80, 230) * u;
+      glowLine(jagged(mid, { x: mid.x + Math.cos(q) * r, y: mid.y + Math.sin(q) * r }, 20 * u, 6), n % 2 ? COLORS[0][0] : COLORS[1][0], "#fff", 3 * u);
+    }
+    burst(mid.x, mid.y, 5, "#ffe9a8", 700);
+  } else {
+    if (a.beam) beam(pa, along(pa, pb, a.reach), 0, t, u);
+    if (b.beam) beam(pb, along(pb, pa, b.reach), 1, t, u);
+  }
+}
+
+// ---------- บอท: จอมเวทเงาสวมหน้ากากคริสตัล ----------
+function drawBot(t) {
+  const k = bot.summon, W = canvas.width, H = canvas.height;
+  const s = vertical() ? W * .15 : Math.min(H * .2, W * .12);
+  const x = vertical() ? fighters[1].pos?.x ?? W * .5 : W * .86;
+  const y = H * (vertical() ? .27 : .5) + Math.sin(t * 2.2) * unit() * 14;
+  const [color, deep, core] = COLORS[1];
+  ctx.save();
+  if (k < 1) {   // วงเวทอัญเชิญและเสาแสง
+    ctx.globalAlpha = 1 - k * .6;
+    const g = ctx.createLinearGradient(x - s, 0, x + s, 0);
+    g.addColorStop(0, "#ff6aa200"); g.addColorStop(.5, "#ffd7e6"); g.addColorStop(1, "#ff6aa200");
+    ctx.fillStyle = g; ctx.fillRect(x - s, 0, s * 2, H);
+    ctx.save(); ctx.translate(x, y + s * 1.9); ctx.scale(1, .3); circle({ x: 0, y: 0 }, s * 1.6, t * 3, color, core, 1); ctx.restore();
+  }
+  ctx.globalAlpha = k;
+  ctx.translate(x, y + (1 - k) * s * 2);
+  const robe = ctx.createLinearGradient(0, -s, 0, s * 2);
+  robe.addColorStop(0, "#3a1450"); robe.addColorStop(1, "#0d0618");
+  ctx.fillStyle = robe; ctx.strokeStyle = color; ctx.lineWidth = s * .03;
+  ctx.beginPath();
+  ctx.moveTo(0, -s * 1.5);
+  ctx.bezierCurveTo(s * .75, -s * 1.25, s * .5, -s * .35, s * .85, -s * .1);
+  ctx.lineTo(s * 1.05, s * 1.7);
+  for (let i = 5; i >= -5; i--) ctx.lineTo(i * s * .2, s * (1.65 + (i % 2 ? .3 : 0) + Math.sin(t * 5 + i) * .06));
+  ctx.lineTo(-s * .85, -s * .1);
+  ctx.bezierCurveTo(-s * .5, -s * .35, -s * .75, -s * 1.25, 0, -s * 1.5);
+  ctx.fill(); ctx.stroke();
+  // หน้ากาก
+  ctx.fillStyle = "#c9f3ff";
+  ctx.beginPath(); ctx.moveTo(0, -s * 1.12); ctx.lineTo(s * .36, -s * .75); ctx.lineTo(0, -s * .18); ctx.lineTo(-s * .36, -s * .75); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = deep; ctx.shadowColor = color; ctx.shadowBlur = 20;
+  for (const side of [-1, 1]) { ctx.beginPath(); ctx.moveTo(side * s * .06, -s * .68); ctx.lineTo(side * s * .24, -s * .8); ctx.lineTo(side * s * .2, -s * .64); ctx.fill(); }
+  ctx.shadowBlur = 0;
+  // คริสตัลลอยรอบตัว
+  for (let i = 0; i < 4; i++) {
+    const q = t * 1.3 + i * Math.PI / 2, cx = Math.cos(q) * s * 1.35, cy = Math.sin(q) * s * .4 + s * .3;
+    ctx.fillStyle = i % 2 ? color : core;
+    ctx.beginPath(); ctx.moveTo(cx, cy - s * .2); ctx.lineTo(cx + s * .09, cy); ctx.lineTo(cx, cy + s * .2); ctx.lineTo(cx - s * .09, cy); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function bars() {
+  const W = canvas.width, u = unit(), w = W * (tall ? .45 : .38), pad = W * .025;
+  fighters.forEach((f, i) => {
+    const x = i ? W - pad - w : pad;
+    const fill = (y, h, k, color) => {
+      ctx.fillStyle = "rgba(5,3,15,.65)"; ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = color; ctx.fillRect(i ? x + w * (1 - k) : x, y, w * k, h);
+      ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+    };
+    ctx.font = `bold ${30 * u}px system-ui, sans-serif`;
+    ctx.textAlign = i ? "right" : "left"; ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = "#fff"; ctx.shadowColor = "#000"; ctx.shadowBlur = 8;
+    ctx.fillText(`${names()[i]}  ❤ ${Math.ceil(f.hp)}`, i ? x + w : x, 40 * u);
+    ctx.shadowBlur = 0;
+    fill(52 * u, 24 * u, f.hp / 100, COLORS[i][1]);
+    fill(82 * u, 12 * u, f.mana / 100, f.empty ? "#777" : "#ffd166");
+  });
+}
+
+function banner(text, size, color = "#fff") {
+  const u = unit(), y = canvas.height * (vertical() ? .56 : .3);
+  ctx.save();
+  ctx.font = `bold ${Math.min(size * u, canvas.width * .9 / Math.max(4, text.length * .55))}px system-ui, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.shadowColor = "#000"; ctx.shadowBlur = 18;
+  ctx.lineWidth = 6; ctx.strokeStyle = "rgba(20,5,40,.9)";
+  ctx.strokeText(text, canvas.width / 2, y);
+  ctx.fillStyle = color; ctx.fillText(text, canvas.width / 2, y);
+  ctx.restore();
+}
+
+// ================= ลูปหลัก =================
+function update(t, dt) {
+  const W = canvas.width;
+  if (mode === "bot") {
+    bot.summon = Math.min(1, bot.summon + dt / 1.5);
+    applyHand(0, hands.slice().sort((a, b) => vertical() ? b.center.y - a.center.y : a.center.x - b.center.x)[0], t, dt);
+    botThink(t, dt);
+  } else if (mode === "two") {
+    bot.summon = 0;
+    for (let i = 0; i < 2; i++)
+      applyHand(i, hands.filter(h => (h.center.x >= W / 2) === !!i).sort((a, b) => b.size - a.size)[0], t, dt);
+  }
+
+  const ready = mode === "two" ? fighters.every(f => t - f.seen < .3) : mode === "bot" && bot.summon >= 1 && t - fighters[0].seen < .3;
+  if (phase === "wait") {
+    timer = ready ? timer + dt : 0;
+    if (timer > .7) { phase = "count"; timer = 0; countShown = 0; }
+  } else if (phase === "count") {
+    timer += dt;
+    const n = 3 - Math.floor(timer);
+    if (n > 0 && n !== countShown) { countShown = n; sound.count(); }
+    if (timer >= 3) { phase = "fight"; timer = 0; sound.fight(); }
+  } else if (phase === "fight") {
+    timer += dt;
+    fight(t, dt);
+  } else {
+    timer += dt;
+    if (timer > 7) newDuel();
+  }
+  fighters.forEach((f, i) => hum(i, f.beam, f.energy));
+}
+
+function readHand(landmarks) {
+  const v = view();
+  const p = landmarks.map(l => ({ x: v.x + (1 - l.x) * v.w, y: v.y + l.y * v.h }));
+  const up = [[8, 6], [12, 10], [16, 14], [20, 18]].map(([tip, pip]) => dist(p[0], p[tip]) > dist(p[0], p[pip]) * 1.15);
+  const count = up.filter(Boolean).length;
+  const pose = count >= 3 ? "open" : count === 0 ? "fist" : "other";
+  const center = { x: (p[0].x + p[5].x + p[17].x) / 3, y: (p[0].y + p[5].y + p[17].y) / 3 };
+  return { pose, center, size: dist(p[0], p[9]) };
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - last) / 1000), t = now / 1000;
+  last = now;
+  shake = Math.max(0, shake - dt * 2);
+
+  if (detector && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    try {
+      hands = detector.detectForVideo(video, now).landmarks.map(readHand)
+        .filter(h => h.center.x > 0 && h.center.x < canvas.width && h.center.y > 0 && h.center.y < canvas.height);
+    }
+    catch (err) { hands = []; $("status").textContent = "จับมือผิดพลาด: " + err.message; }
+  }
+  if (detector) update(t, dt);
+
+  ctx.fillStyle = "#0b0a14";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.translate(rand(-12, 12) * shake, rand(-12, 12) * shake);
+  if (video.videoWidth) {
+    const v = view();
+    ctx.save(); ctx.translate(canvas.width, 0); ctx.scale(-1, 1); ctx.drawImage(video, v.x, v.y, v.w, v.h); ctx.restore();
+    ctx.fillStyle = `rgba(12,6,36,${phase === "fight" || phase === "over" ? .4 : .15})`;
+    ctx.fillRect(-20, -20, canvas.width + 40, canvas.height + 40);
+  }
+  if (mode === "bot") drawBot(t);
+  drawMagic(t);
+
+  rings = rings.filter(r => (r.life -= dt * 1.4) > 0);
+  for (const r of rings) {
+    r.r += r.speed * dt;
+    ctx.globalAlpha = r.life; ctx.strokeStyle = r.color; ctx.lineWidth = 26 * r.life;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 7); ctx.stroke();
+  }
+  sparks = sparks.filter(p => (p.life -= dt) > 0);
+  for (const p of sparks) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt;
+    ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // โดนโจมตี ขอบจอวาบสีของฝั่งตรงข้าม
+  fighters.forEach((f, i) => {
+    f.flash = Math.max(0, f.flash - dt * 1.8);
+    if (!f.flash) return;
+    const W = canvas.width, H = canvas.height;
+    const g = vertical() ? ctx.createLinearGradient(0, i ? 0 : H, 0, H / 2) : ctx.createLinearGradient(i ? W : 0, 0, W / 2, 0);
+    g.addColorStop(0, `rgba(${i ? "40,130,255" : "255,40,100"},${f.flash})`);
+    g.addColorStop(.6, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    if (vertical()) ctx.fillRect(0, i ? 0 : H / 2, W, H / 2);
+    else ctx.fillRect(i ? W / 2 : 0, 0, W / 2, H);
+  });
+
+  if (!detector) return;
+  if (mode === "none") { banner(tall ? "กด 🤖 หรือ 👥 ด้านล่าง" : "กด 🤖 เสกบอท หรือ 👥 เล่น 2 คน", 46); return; }
+  bars();
+  if (phase === "wait") banner(mode === "bot" ? (bot.summon < 1 ? "กำลังอัญเชิญบอท…" : (tall ? "ยกมือด้านล่างจอ เพื่อรับคำท้า" : "ยกมือฝั่งซ้ายเพื่อรับคำท้า")) : "ยกมือคนละข้าง ซ้าย 1 คน ขวา 1 คน", 44);
+  else if (phase === "count") banner(String(Math.max(1, 3 - Math.floor(timer))), 170, "#ffd166");
+  else if (phase === "fight" && timer < 1) banner("ดวล!", 140, "#ffd166");
+  else if (phase === "over") banner(winner === 2 ? "เสมอ!" : mode === "bot" ? (winner ? "บอทชนะ! 💀" : "คุณชนะ! 🏆") : `${names()[winner]} ชนะ! 🏆`, 96, winner === 2 ? "#fff" : COLORS[winner][0]);
+}
+requestAnimationFrame(frame);
+
+// ================= ปุ่ม =================
+function setTall(on) {
+  tall = on;
+  canvas.width = on ? 720 : 1280;
+  canvas.height = on ? 1280 : 720;
+  $("turn").textContent = "📱 จอ: " + (on ? "ตั้ง" : "นอน");
+  hands = [];
+  newDuel();
+}
+const upright = matchMedia("(orientation: portrait)");
+setTall(upright.matches);
+upright.addEventListener("change", e => { if (!manualTurn && recorder?.state !== "recording") setTall(e.matches); });
+$("turn").onclick = () => { manualTurn = true; setTall(!tall); };
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  ensureAudio();
+  $("status").textContent = "กำลังเปิดกล้อง…";
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" } });
+    await video.play();
+  } catch (err) {
+    $("status").textContent = "เปิดกล้องไม่ได้: " + err.message;
+    $("start").disabled = false;
+    return;
+  }
+  $("start").hidden = true;
+  $("rec").disabled = !window.MediaRecorder;
+  $("status").textContent = "กำลังโหลดตัวจับมือ รอสักครู่…";
+  try {
+    const vision = await import(CDN + "/vision_bundle.mjs");
+    const files = await vision.FilesetResolver.forVisionTasks(CDN + "/wasm");
+    detector = await vision.HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: HAND_MODEL, delegate: "CPU" }, runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: .3, minHandPresenceConfidence: .3, minTrackingConfidence: .3
+    });
+    $("status").textContent = "พร้อมแล้ว · ✋ ยิง · ✊ โล่และชาร์จมานา (แถบเหลือง) · ลำแสงชนกันให้เขย่ามือ";
+  } catch (err) {
+    console.warn(err);
+    $("status").textContent = "โหลดตัวจับมือไม่สำเร็จ เช็กเน็ตแล้วรีเฟรช · " + err.message;
+  }
+};
+
+$("bot").onclick = () => { ensureAudio(); mode = "bot"; bot.summon = 0; newDuel(); sound.summon(); };
+$("two").onclick = () => { ensureAudio(); mode = "two"; newDuel(); };
+$("again").onclick = () => { ensureAudio(); newDuel(); };
+
+$("rec").onclick = () => {
+  if (recorder?.state === "recording") { recorder.stop(); return; }
+  ensureAudio();
+  const stream = canvas.captureStream(30);
+  audioOut?.stream.getAudioTracks().forEach(track => stream.addTrack(track));
+  const type = ["video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(m => MediaRecorder.isTypeSupported(m));
+  const chunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 8_000_000 });
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    const link = $("save");
+    if (link.href) URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(new Blob(chunks, { type: recorder.mimeType }));
+    link.download = "magic-duel-" + Date.now() + (recorder.mimeType.includes("mp4") ? ".mp4" : ".webm");
+    link.hidden = false;
+    $("turn").disabled = false;
+    $("rec").textContent = "● อัดคลิป"; $("rec").classList.remove("on");
+  };
+  recorder.start();
+  $("turn").disabled = true;   // ห้ามสลับแนวจอระหว่างอัด
+  $("save").hidden = true;
+  $("rec").textContent = "■ หยุดอัด"; $("rec").classList.add("on");
+};
+</script>
+</body>
+</html>
